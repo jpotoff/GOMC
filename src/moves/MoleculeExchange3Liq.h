@@ -373,11 +373,15 @@ inline uint MoleculeExchange3Liq::Transform() {
     // we will reject the move
     //
     // The molecule just built is oldMol[sourceBox][n - 1], as in
-    // MoleculeExchange2Liq. This used to read newMol[sourceBox][n], one past
-    // the end of the vector: an indeterminate bool that CalcEn could read as
-    // overlap (skipping the Ewald terms) while Accept read as no overlap
-    // (accepting the move), so the reciprocal and correction energies were
-    // never applied. EwaldMEMCTest.MEMC3LiqMoveConsistency catches it.
+    // MoleculeExchange2Liq.
+    //
+    // The line below used to read: overlap |=newMol[sourceBox][n]
+    //
+    // That led to the code reading one index past the end of the vector,
+    // producing an indeterminate bool that CalcEn could read as
+    // overlap (skipping the Ewald terms) while Accept could read as no overlap
+    // (accepting the move).  The result was the Ewald reciprocal and correction
+    // energies were never applied.
     overlap |= oldMol[sourceBox][n - 1].HasOverlap();
     if (!overlap) {
       // Add bonded energy because we don't consider it in DCRotate.cpp
