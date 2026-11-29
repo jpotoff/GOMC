@@ -301,6 +301,130 @@ build_tiny_cache(const std::vector<XYZ> &coords, int kmax_val, int numAtoms,
   }
 }
 
+//
+// Per-molecule reciprocal updates.
+//
+// The change a move makes to the structure factor is
+//
+//   dS(k) = sum_{added} q exp(i k.r) - sum_{removed} q exp(i k.r)
+//
+// so the callers list every added position at +q and every removed one at
+// -q, and one sum over that list gives dS directly. MolReciprocal used to keep
+// four accumulators (new and old, real and imaginary) over two 26-atom loops
+// per k-vector; at 26 atoms the 8-wide loop spent ~40% of its time in the
+// scalar remainder, the horizontal reductions and loop overhead, and ~86% at
+// ethane's 8 atoms. Merged, there are two accumulators.
+//
+// The list is padded to a multiple of kRecipLane with zero charges, so the
+// inner loop is whole vectors with no remainder. A padded entry contributes
+// q * (finite) = 0 exactly. Merging matters for the padding cost: 52 entries
+// pad to 56 (7% idle lanes), where 26 would pad to 32 (19%).
+//
+namespace {
+constexpr int kRecipLane = 8;
+}
+
+int Ewald::MolRecipPrepare(const uint box) {
+  const int n = (int)molRecipCharges.size();
+  if (n == 0)
+    return 0;
+  const int nPad = (n + kRecipLane - 1) / kRecipLane * kRecipLane;
+  molRecipCoords.resize(nPad, XYZ(0.0, 0.0, 0.0));
+  molRecipCharges.resize(nPad, 0.0);
+  const int kmax_val = kmax[box];
+  const int cacheSize = (kmax_val + 1) * nPad;
+  if ((int)molTrigCosX.size() < cacheSize) {
+    molTrigCosX.resize(cacheSize);
+    molTrigSinX.resize(cacheSize);
+    molTrigCosY.resize(cacheSize);
+    molTrigSinY.resize(cacheSize);
+    molTrigCosZ.resize(cacheSize);
+    molTrigSinZ.resize(cacheSize);
+  }
+  build_tiny_cache(molRecipCoords, kmax_val, nPad, b1_vecRef[box],
+                   b2_vecRef[box], b3_vecRef[box], molTrigCosX, molTrigSinX,
+                   molTrigCosY, molTrigSinY, molTrigCosZ, molTrigSinZ);
+  return nPad;
+}
+
+double Ewald::MolRecipDelta(const uint box, const int nPad,
+                            const bool fromRef) {
+  double energyRecipNew = 0.0;
+  const double *const q = molRecipCharges.data();
+  const double *const cosX = molTrigCosX.data();
+  const double *const sinX = molTrigSinX.data();
+  const double *const cosY = molTrigCosY.data();
+  const double *const sinY = molTrigSinY.data();
+  const double *const cosZ = molTrigCosZ.data();
+  const double *const sinZ = molTrigSinZ.data();
+  const int *const kxI = kx_indRef[box];
+  const int *const kyI = ky_indRef[box];
+  const int *const kzI = kz_indRef[box];
+  const double *const pre = prefactRef[box];
+  // With !fromRef the reference is the array being written. Each k reads its
+  // own element before writing it, so that is safe.
+  const double *const refR = fromRef ? sumRref[box] : sumRnew[box];
+  const double *const refI = fromRef ? sumIref[box] : sumInew[box];
+  double *const outR = sumRnew[box];
+  double *const outI = sumInew[box];
+  const int nK = (int)imageSizeRef[box];
+
+#ifdef _OPENMP
+#pragma omp parallel for default(none)                                         \
+    firstprivate(q, cosX, sinX, cosY, sinY, cosZ, sinZ, kxI, kyI, kzI, pre,    \
+                     refR, refI, outR, outI, nK, nPad)                         \
+    reduction(+ : energyRecipNew)
+#endif
+  for (int i = 0; i < nK; i++) {
+    const int nx = std::abs(kxI[i]);
+    const int ny = std::abs(kyI[i]);
+    const int nz = std::abs(kzI[i]);
+    const double sign_x = kxI[i] < 0 ? -1.0 : 1.0;
+    const double sign_y = kyI[i] < 0 ? -1.0 : 1.0;
+    const double sign_z = kzI[i] < 0 ? -1.0 : 1.0;
+    const double *const cxp = cosX + nx * nPad;
+    const double *const sxp = sinX + nx * nPad;
+    const double *const cyp = cosY + ny * nPad;
+    const double *const syp = sinY + ny * nPad;
+    const double *const czp = cosZ + nz * nPad;
+    const double *const szp = sinZ + nz * nPad;
+
+    // Per-lane accumulators across blocks; one horizontal sum per k at the
+    // end. The fixed trip count lets the compiler emit whole vectors only.
+    double accR[kRecipLane] = {0.0};
+    double accI[kRecipLane] = {0.0};
+    for (int b = 0; b < nPad; b += kRecipLane) {
+#pragma omp simd
+      for (int l = 0; l < kRecipLane; ++l) {
+        const int j = b + l;
+        const double cx = cxp[j];
+        const double sx = sxp[j] * sign_x;
+        const double cy = cyp[j];
+        const double sy = syp[j] * sign_y;
+        const double cz = czp[j];
+        const double sz = szp[j] * sign_z;
+        const double cxy = cx * cy - sx * sy;
+        const double sxy = sx * cy + cx * sy;
+        accR[l] += q[j] * (cxy * cz - sxy * sz);
+        accI[l] += q[j] * (sxy * cz + cxy * sz);
+      }
+    }
+    double deltaR = 0.0, deltaI = 0.0;
+    for (int l = 0; l < kRecipLane; ++l) {
+      deltaR += accR[l];
+      deltaI += accI[l];
+    }
+
+    const double r0 = refR[i];
+    const double i0 = refI[i];
+    outR[i] = r0 + deltaR;
+    outI[i] = i0 + deltaI;
+    energyRecipNew +=
+        (deltaR * (2.0 * r0 + deltaR) + deltaI * (2.0 * i0 + deltaI)) * pre[i];
+  }
+  return energyRecipNew;
+}
+
 // calculate reciprocal terms for a box. Should be called only at
 // the start of the simulation to initialize the settings and when
 // testing a change in box dimensions, such as a volume transfer.
@@ -745,112 +869,28 @@ double Ewald::MolReciprocal(XYZArray const &molCoords, const uint molIndex,
                          MolCharge, imageSizeRef[box], sumRnew[box],
                          sumInew[box], energyRecipNew, box);
 #else
-    std::vector<XYZ> coordsNew, coordsOld;
-    std::vector<double> charges;
+    // Trial positions at +q, current positions at -q; see MolRecipPrepare.
+    molRecipCoords.clear();
+    molRecipCharges.clear();
     for (uint p = 0; p < length; ++p) {
-      uint currentAtom = startAtom + p;
+      const uint currentAtom = startAtom + p;
       if (!particleHasNoCharge[currentAtom]) {
-        coordsNew.push_back(molCoords.Get(p));
-        coordsOld.push_back(currentCoords.Get(currentAtom));
-        charges.push_back(thisKind.AtomCharge(p) * lambdaCoef);
+        molRecipCoords.push_back(molCoords.Get(p));
+        molRecipCharges.push_back(thisKind.AtomCharge(p) * lambdaCoef);
       }
     }
-
-    int numFlatAtoms = coordsNew.size();
-    int kmax_val = kmax[box];
-    int cacheSize = (kmax_val + 1) * numFlatAtoms;
-
-    std::vector<double> cos_x_new(cacheSize), sin_x_new(cacheSize);
-    std::vector<double> cos_y_new(cacheSize), sin_y_new(cacheSize);
-    std::vector<double> cos_z_new(cacheSize), sin_z_new(cacheSize);
-
-    std::vector<double> cos_x_old(cacheSize), sin_x_old(cacheSize);
-    std::vector<double> cos_y_old(cacheSize), sin_y_old(cacheSize);
-    std::vector<double> cos_z_old(cacheSize), sin_z_old(cacheSize);
-
-    XYZ b1 = b1_vecRef[box];
-    XYZ b2 = b2_vecRef[box];
-    XYZ b3 = b3_vecRef[box];
-
-    if (numFlatAtoms > 0) {
-      build_tiny_cache(coordsNew, kmax_val, numFlatAtoms, b1, b2, b3, cos_x_new,
-                       sin_x_new, cos_y_new, sin_y_new, cos_z_new, sin_z_new);
-      build_tiny_cache(coordsOld, kmax_val, numFlatAtoms, b1, b2, b3, cos_x_old,
-                       sin_x_old, cos_y_old, sin_y_old, cos_z_old, sin_z_old);
+    const int nCharged = (int)molRecipCharges.size();
+    for (int c = 0; c < nCharged; ++c) {
+      molRecipCharges.push_back(-molRecipCharges[c]);
     }
-
-#ifdef _OPENMP
-#pragma omp parallel for default(none)                                         \
-    shared(box, lambdaCoef, charges, numFlatAtoms, kmax_val, kx_indRef,        \
-               ky_indRef, kz_indRef, sumRnew, sumInew, sumRref, sumIref,       \
-               prefactRef, imageSizeRef, cos_x_new, sin_x_new, cos_y_new,      \
-               sin_y_new, cos_z_new, sin_z_new, cos_x_old, sin_x_old,          \
-               cos_y_old, sin_y_old, cos_z_old, sin_z_old)                     \
-    reduction(+ : energyRecipNew)
-#endif
-    for (int i = 0; i < (int)imageSizeRef[box]; i++) {
-      double sumRealNew = 0.0;
-      double sumImaginaryNew = 0.0;
-      double sumRealOld = 0.0;
-      double sumImaginaryOld = 0.0;
-
-      int nx = std::abs(kx_indRef[box][i]);
-      int ny = std::abs(ky_indRef[box][i]);
-      int nz = std::abs(kz_indRef[box][i]);
-      int sign_x = kx_indRef[box][i] < 0 ? -1 : 1;
-      int sign_y = ky_indRef[box][i] < 0 ? -1 : 1;
-      int sign_z = kz_indRef[box][i] < 0 ? -1 : 1;
-
-      int nx_offset = nx * numFlatAtoms;
-      int ny_offset = ny * numFlatAtoms;
-      int nz_offset = nz * numFlatAtoms;
-
-#pragma omp simd reduction(+ : sumRealNew, sumImaginaryNew, sumRealOld,        \
-                               sumImaginaryOld)
-      for (int j = 0; j < numFlatAtoms; ++j) {
-        // NEW
-        double cx = cos_x_new[nx_offset + j];
-        double sx = sin_x_new[nx_offset + j] * sign_x;
-        double cy = cos_y_new[ny_offset + j];
-        double sy = sin_y_new[ny_offset + j] * sign_y;
-        double cz = cos_z_new[nz_offset + j];
-        double sz = sin_z_new[nz_offset + j] * sign_z;
-
-        double cxy = cx * cy - sx * sy;
-        double sxy = sx * cy + cx * sy;
-        double cNew = cxy * cz - sxy * sz;
-        double sNew = sxy * cz + cxy * sz;
-
-        sumRealNew += charges[j] * cNew;
-        sumImaginaryNew += charges[j] * sNew;
-
-        // OLD
-        cx = cos_x_old[nx_offset + j];
-        sx = sin_x_old[nx_offset + j] * sign_x;
-        cy = cos_y_old[ny_offset + j];
-        sy = sin_y_old[ny_offset + j] * sign_y;
-        cz = cos_z_old[nz_offset + j];
-        sz = sin_z_old[nz_offset + j] * sign_z;
-
-        cxy = cx * cy - sx * sy;
-        sxy = sx * cy + cx * sy;
-        double cOld = cxy * cz - sxy * sz;
-        double sOld = sxy * cz + cxy * sz;
-
-        sumRealOld += charges[j] * cOld;
-        sumImaginaryOld += charges[j] * sOld;
+    for (uint p = 0; p < length; ++p) {
+      const uint currentAtom = startAtom + p;
+      if (!particleHasNoCharge[currentAtom]) {
+        molRecipCoords.push_back(currentCoords.Get(currentAtom));
       }
-
-      double deltaR = sumRealNew - sumRealOld;
-      double deltaI = sumImaginaryNew - sumImaginaryOld;
-
-      sumRnew[box][i] = sumRref[box][i] + deltaR;
-      sumInew[box][i] = sumIref[box][i] + deltaI;
-
-      energyRecipNew += (deltaR * (2.0 * sumRref[box][i] + deltaR) +
-                         deltaI * (2.0 * sumIref[box][i] + deltaI)) *
-                        prefactRef[box][i];
     }
+    const int nPad = MolRecipPrepare(box);
+    energyRecipNew = MolRecipDelta(box, nPad, true);
 #endif
     // energyRecipOld is not needed for the analytical difference, 
     // but the GOMC_EVENT_STOP remains.
@@ -870,7 +910,7 @@ double Ewald::SwapDestRecip(const cbmc::TrialMol &newMol, const uint box,
   if (box < BOXES_WITH_U_NB) {
     GOMC_EVENT_START(1, GomcProfileEvent::RECIP_SWAP_ENERGY);
     MoleculeKind const &thisKind = newMol.GetKind();
-    XYZArray molCoords = newMol.GetCoords();
+    XYZArray const &molCoords = newMol.GetCoords();
     uint length = thisKind.NumAtoms();
 #ifdef GOMC_CUDA
     bool insert = true;
@@ -882,83 +922,18 @@ double Ewald::SwapDestRecip(const cbmc::TrialMol &newMol, const uint box,
                           imageSizeRef[box], sumRnew[box], sumInew[box], insert,
                           energyRecipNew, box);
 #else
-    uint startAtom = mols.MolStart(molIndex);
-    std::vector<XYZ> coordsNew;
-    std::vector<double> charges;
+    // Inserted positions at +q; see MolRecipPrepare.
+    const uint startAtom = mols.MolStart(molIndex);
+    molRecipCoords.clear();
+    molRecipCharges.clear();
     for (uint p = 0; p < length; ++p) {
       if (!particleHasNoCharge[startAtom + p]) {
-        coordsNew.push_back(molCoords.Get(p));
-        charges.push_back(thisKind.AtomCharge(p));
+        molRecipCoords.push_back(molCoords.Get(p));
+        molRecipCharges.push_back(thisKind.AtomCharge(p));
       }
     }
-
-    int numFlatAtoms = coordsNew.size();
-    int kmax_val = kmax[box];
-    int cacheSize = (kmax_val + 1) * numFlatAtoms;
-
-    std::vector<double> cos_x_new(cacheSize), sin_x_new(cacheSize);
-    std::vector<double> cos_y_new(cacheSize), sin_y_new(cacheSize);
-    std::vector<double> cos_z_new(cacheSize), sin_z_new(cacheSize);
-
-    XYZ b1 = b1_vecRef[box];
-    XYZ b2 = b2_vecRef[box];
-    XYZ b3 = b3_vecRef[box];
-
-    if (numFlatAtoms > 0) {
-      build_tiny_cache(coordsNew, kmax_val, numFlatAtoms, b1, b2, b3, cos_x_new,
-                       sin_x_new, cos_y_new, sin_y_new, cos_z_new, sin_z_new);
-    }
-
-#ifdef _OPENMP
-#pragma omp parallel for default(none)                                         \
-    shared(box, charges, numFlatAtoms, kmax_val, kx_indRef, ky_indRef,         \
-               kz_indRef, sumRnew, sumInew, sumRref, sumIref, prefactRef,      \
-               imageSizeRef, cos_x_new, sin_x_new, cos_y_new, sin_y_new,       \
-               cos_z_new, sin_z_new) reduction(+ : energyRecipNew)
-#endif
-    for (int i = 0; i < (int)imageSizeRef[box]; i++) {
-      double sumRealNew = 0.0;
-      double sumImaginaryNew = 0.0;
-
-      int nx = std::abs(kx_indRef[box][i]);
-      int ny = std::abs(ky_indRef[box][i]);
-      int nz = std::abs(kz_indRef[box][i]);
-      int sign_x = kx_indRef[box][i] < 0 ? -1 : 1;
-      int sign_y = ky_indRef[box][i] < 0 ? -1 : 1;
-      int sign_z = kz_indRef[box][i] < 0 ? -1 : 1;
-
-      int nx_offset = nx * numFlatAtoms;
-      int ny_offset = ny * numFlatAtoms;
-      int nz_offset = nz * numFlatAtoms;
-
-#pragma omp simd reduction(+ : sumRealNew, sumImaginaryNew)
-      for (int j = 0; j < numFlatAtoms; ++j) {
-        double cx = cos_x_new[nx_offset + j];
-        double sx = sin_x_new[nx_offset + j] * sign_x;
-        double cy = cos_y_new[ny_offset + j];
-        double sy = sin_y_new[ny_offset + j] * sign_y;
-        double cz = cos_z_new[nz_offset + j];
-        double sz = sin_z_new[nz_offset + j] * sign_z;
-
-        double cxy = cx * cy - sx * sy;
-        double sxy = sx * cy + cx * sy;
-        double cNew = cxy * cz - sxy * sz;
-        double sNew = sxy * cz + cxy * sz;
-
-        sumRealNew += charges[j] * cNew;
-        sumImaginaryNew += charges[j] * sNew;
-      }
-
-      double deltaR = sumRealNew;
-      double deltaI = sumImaginaryNew;
-
-      sumRnew[box][i] = sumRref[box][i] + deltaR;
-      sumInew[box][i] = sumIref[box][i] + deltaI;
-
-      energyRecipNew += (deltaR * (2.0 * sumRref[box][i] + deltaR) +
-                         deltaI * (2.0 * sumIref[box][i] + deltaI)) *
-                        prefactRef[box][i];
-    }
+    const int nPad = MolRecipPrepare(box);
+    energyRecipNew = MolRecipDelta(box, nPad, true);
 #endif
     GOMC_EVENT_STOP(1, GomcProfileEvent::RECIP_SWAP_ENERGY);
   }
@@ -1192,7 +1167,7 @@ double Ewald::SwapSourceRecip(const cbmc::TrialMol &oldMol, const uint box,
   if (box < BOXES_WITH_U_NB) {
     GOMC_EVENT_START(1, GomcProfileEvent::RECIP_SWAP_ENERGY);
     MoleculeKind const &thisKind = oldMol.GetKind();
-    XYZArray molCoords = oldMol.GetCoords();
+    XYZArray const &molCoords = oldMol.GetCoords();
     uint length = thisKind.NumAtoms();
 #ifdef GOMC_CUDA
     bool insert = false;
@@ -1205,83 +1180,18 @@ double Ewald::SwapSourceRecip(const cbmc::TrialMol &oldMol, const uint box,
                           energyRecipNew, box);
 
 #else
-    uint startAtom = mols.MolStart(molIndex);
-    std::vector<XYZ> coordsNew;
-    std::vector<double> charges;
+    // Removed positions at -q; see MolRecipPrepare.
+    const uint startAtom = mols.MolStart(molIndex);
+    molRecipCoords.clear();
+    molRecipCharges.clear();
     for (uint p = 0; p < length; ++p) {
       if (!particleHasNoCharge[startAtom + p]) {
-        coordsNew.push_back(molCoords.Get(p));
-        charges.push_back(thisKind.AtomCharge(p));
+        molRecipCoords.push_back(molCoords.Get(p));
+        molRecipCharges.push_back(-thisKind.AtomCharge(p));
       }
     }
-
-    int numFlatAtoms = coordsNew.size();
-    int kmax_val = kmax[box];
-    int cacheSize = (kmax_val + 1) * numFlatAtoms;
-
-    std::vector<double> cos_x_new(cacheSize), sin_x_new(cacheSize);
-    std::vector<double> cos_y_new(cacheSize), sin_y_new(cacheSize);
-    std::vector<double> cos_z_new(cacheSize), sin_z_new(cacheSize);
-
-    XYZ b1 = b1_vecRef[box];
-    XYZ b2 = b2_vecRef[box];
-    XYZ b3 = b3_vecRef[box];
-
-    if (numFlatAtoms > 0) {
-      build_tiny_cache(coordsNew, kmax_val, numFlatAtoms, b1, b2, b3, cos_x_new,
-                       sin_x_new, cos_y_new, sin_y_new, cos_z_new, sin_z_new);
-    }
-
-#ifdef _OPENMP
-#pragma omp parallel for default(none)                                         \
-    shared(box, charges, numFlatAtoms, kmax_val, kx_indRef, ky_indRef,         \
-               kz_indRef, sumRnew, sumInew, sumRref, sumIref, prefactRef,      \
-               imageSizeRef, cos_x_new, sin_x_new, cos_y_new, sin_y_new,       \
-               cos_z_new, sin_z_new) reduction(+ : energyRecipNew)
-#endif
-    for (int i = 0; i < (int)imageSizeRef[box]; i++) {
-      double sumRealNew = 0.0;
-      double sumImaginaryNew = 0.0;
-
-      int nx = std::abs(kx_indRef[box][i]);
-      int ny = std::abs(ky_indRef[box][i]);
-      int nz = std::abs(kz_indRef[box][i]);
-      int sign_x = kx_indRef[box][i] < 0 ? -1 : 1;
-      int sign_y = ky_indRef[box][i] < 0 ? -1 : 1;
-      int sign_z = kz_indRef[box][i] < 0 ? -1 : 1;
-
-      int nx_offset = nx * numFlatAtoms;
-      int ny_offset = ny * numFlatAtoms;
-      int nz_offset = nz * numFlatAtoms;
-
-#pragma omp simd reduction(+ : sumRealNew, sumImaginaryNew)
-      for (int j = 0; j < numFlatAtoms; ++j) {
-        double cx = cos_x_new[nx_offset + j];
-        double sx = sin_x_new[nx_offset + j] * sign_x;
-        double cy = cos_y_new[ny_offset + j];
-        double sy = sin_y_new[ny_offset + j] * sign_y;
-        double cz = cos_z_new[nz_offset + j];
-        double sz = sin_z_new[nz_offset + j] * sign_z;
-
-        double cxy = cx * cy - sx * sy;
-        double sxy = sx * cy + cx * sy;
-        double cNew = cxy * cz - sxy * sz;
-        double sNew = sxy * cz + cxy * sz;
-
-        sumRealNew += charges[j] * cNew;
-        sumImaginaryNew += charges[j] * sNew;
-      }
-
-      double deltaR = -sumRealNew;
-      double deltaI = -sumImaginaryNew;
-
-      sumRnew[box][i] = sumRref[box][i] + deltaR;
-      sumInew[box][i] = sumIref[box][i] + deltaI;
-
-      energyRecipNew += (deltaR * (2.0 * sumRref[box][i] + deltaR) +
-                         deltaI * (2.0 * sumIref[box][i] + deltaI)) *
-                        prefactRef[box][i];
-    }
+    const int nPad = MolRecipPrepare(box);
+    energyRecipNew = MolRecipDelta(box, nPad, true);
 #endif
     GOMC_EVENT_STOP(1, GomcProfileEvent::RECIP_SWAP_ENERGY);
   }
@@ -1308,145 +1218,37 @@ double Ewald::MolExchangeReciprocal(const std::vector<cbmc::TrialMol> &newMol,
     lengthNew = thisKindNew.NumAtoms();
     lengthOld = thisKindOld.NumAtoms();
 
-    std::vector<XYZ> coordsNew, coordsOld;
-    std::vector<double> chargesNew, chargesOld;
-
+    // Inserted positions at +q, removed ones at -q, in one list; see
+    // MolRecipPrepare. On the second call for a pair of molecules the
+    // reference is the result of the first (sumRnew), not sumRref.
+    molRecipCoords.clear();
+    molRecipCharges.clear();
     for (uint m = 0; m < newMol.size(); m++) {
-        uint newMoleculeIndex = molIndexNew[m];
-        double lambdaCoef = GetLambdaCoef(newMoleculeIndex, box);
-        for (uint p = 0; p < lengthNew; ++p) {
-            unsigned long currentAtom = mols.MolStart(newMoleculeIndex) + p;
-            if (!particleHasNoCharge[currentAtom]) {
-                coordsNew.push_back(newMol[m].GetCoords().Get(p));
-                chargesNew.push_back(thisKindNew.AtomCharge(p) * lambdaCoef);
-            }
+      const uint newMoleculeIndex = molIndexNew[m];
+      const double lambdaCoef = GetLambdaCoef(newMoleculeIndex, box);
+      const XYZArray &coords = newMol[m].GetCoords();
+      for (uint p = 0; p < lengthNew; ++p) {
+        const unsigned long currentAtom = mols.MolStart(newMoleculeIndex) + p;
+        if (!particleHasNoCharge[currentAtom]) {
+          molRecipCoords.push_back(coords.Get(p));
+          molRecipCharges.push_back(thisKindNew.AtomCharge(p) * lambdaCoef);
         }
+      }
     }
-
     for (uint m = 0; m < oldMol.size(); m++) {
-        uint oldMoleculeIndex = molIndexOld[m];
-        double lambdaCoef = GetLambdaCoef(oldMoleculeIndex, box);
-        for (uint p = 0; p < lengthOld; ++p) {
-            unsigned long currentAtom = mols.MolStart(oldMoleculeIndex) + p;
-            if (!particleHasNoCharge[currentAtom]) {
-                coordsOld.push_back(oldMol[m].GetCoords().Get(p));
-                chargesOld.push_back(thisKindOld.AtomCharge(p) * lambdaCoef);
-            }
+      const uint oldMoleculeIndex = molIndexOld[m];
+      const double lambdaCoef = GetLambdaCoef(oldMoleculeIndex, box);
+      const XYZArray &coords = oldMol[m].GetCoords();
+      for (uint p = 0; p < lengthOld; ++p) {
+        const unsigned long currentAtom = mols.MolStart(oldMoleculeIndex) + p;
+        if (!particleHasNoCharge[currentAtom]) {
+          molRecipCoords.push_back(coords.Get(p));
+          molRecipCharges.push_back(-thisKindOld.AtomCharge(p) * lambdaCoef);
         }
-    }
-
-    int numFlatAtomsNew = coordsNew.size();
-    int numFlatAtomsOld = coordsOld.size();
-    int kmax_val = kmax[box];
-
-    int cacheSizeNew = (kmax_val + 1) * numFlatAtomsNew;
-    std::vector<double> cos_x_new(cacheSizeNew), sin_x_new(cacheSizeNew);
-    std::vector<double> cos_y_new(cacheSizeNew), sin_y_new(cacheSizeNew);
-    std::vector<double> cos_z_new(cacheSizeNew), sin_z_new(cacheSizeNew);
-
-    int cacheSizeOld = (kmax_val + 1) * numFlatAtomsOld;
-    std::vector<double> cos_x_old(cacheSizeOld), sin_x_old(cacheSizeOld);
-    std::vector<double> cos_y_old(cacheSizeOld), sin_y_old(cacheSizeOld);
-    std::vector<double> cos_z_old(cacheSizeOld), sin_z_old(cacheSizeOld);
-
-    XYZ b1 = b1_vecRef[box];
-    XYZ b2 = b2_vecRef[box];
-    XYZ b3 = b3_vecRef[box];
-
-    if (numFlatAtomsNew > 0) {
-        build_tiny_cache(coordsNew, kmax_val, numFlatAtomsNew, b1, b2, b3,
-                         cos_x_new, sin_x_new, cos_y_new, sin_y_new, cos_z_new, sin_z_new);
-    }
-    if (numFlatAtomsOld > 0) {
-        build_tiny_cache(coordsOld, kmax_val, numFlatAtomsOld, b1, b2, b3,
-                         cos_x_old, sin_x_old, cos_y_old, sin_y_old, cos_z_old, sin_z_old);
-    }
-
-#ifdef _OPENMP
-#pragma omp parallel for default(none)                                         \
-    shared(box, first_call, chargesNew, chargesOld, numFlatAtomsNew, numFlatAtomsOld, kmax_val, \
-           kx_indRef, ky_indRef, kz_indRef, sumRnew, sumInew, sumRref, sumIref, prefactRef, imageSizeRef, \
-           cos_x_new, sin_x_new, cos_y_new, sin_y_new, cos_z_new, sin_z_new, \
-           cos_x_old, sin_x_old, cos_y_old, sin_y_old, cos_z_old, sin_z_old) \
-    reduction(+ : energyRecipNew)
-#endif
-    for (int i = 0; i < (int)imageSizeRef[box]; i++) {
-      double sumRealNew = 0.0;
-      double sumImaginaryNew = 0.0;
-
-      int nx = std::abs(kx_indRef[box][i]);
-      int ny = std::abs(ky_indRef[box][i]);
-      int nz = std::abs(kz_indRef[box][i]);
-      int sign_x = kx_indRef[box][i] < 0 ? -1 : 1;
-      int sign_y = ky_indRef[box][i] < 0 ? -1 : 1;
-      int sign_z = kz_indRef[box][i] < 0 ? -1 : 1;
-
-      int nx_offset_new = nx * numFlatAtomsNew;
-      int ny_offset_new = ny * numFlatAtomsNew;
-      int nz_offset_new = nz * numFlatAtomsNew;
-
-#pragma omp simd reduction(+ : sumRealNew, sumImaginaryNew)
-      for (int j = 0; j < numFlatAtomsNew; ++j) {
-         double cx = cos_x_new[nx_offset_new + j];
-         double sx = sin_x_new[nx_offset_new + j] * sign_x;
-         double cy = cos_y_new[ny_offset_new + j];
-         double sy = sin_y_new[ny_offset_new + j] * sign_y;
-         double cz = cos_z_new[nz_offset_new + j];
-         double sz = sin_z_new[nz_offset_new + j] * sign_z;
-
-         double cxy = cx * cy - sx * sy;
-         double sxy = sx * cy + cx * sy;
-         double cNew = cxy * cz - sxy * sz;
-         double sNew = sxy * cz + cxy * sz;
-
-         sumRealNew += chargesNew[j] * cNew;
-         sumImaginaryNew += chargesNew[j] * sNew;
-      }
-
-      int nx_offset_old = nx * numFlatAtomsOld;
-      int ny_offset_old = ny * numFlatAtomsOld;
-      int nz_offset_old = nz * numFlatAtomsOld;
-
-#pragma omp simd reduction(- : sumRealNew, sumImaginaryNew)
-      for (int j = 0; j < numFlatAtomsOld; ++j) {
-         double cx = cos_x_old[nx_offset_old + j];
-         double sx = sin_x_old[nx_offset_old + j] * sign_x;
-         double cy = cos_y_old[ny_offset_old + j];
-         double sy = sin_y_old[ny_offset_old + j] * sign_y;
-         double cz = cos_z_old[nz_offset_old + j];
-         double sz = sin_z_old[nz_offset_old + j] * sign_z;
-
-         double cxy = cx * cy - sx * sy;
-         double sxy = sx * cy + cx * sy;
-         double cOld = cxy * cz - sxy * sz;
-         double sOld = sxy * cz + cxy * sz;
-
-         sumRealNew -= chargesOld[j] * cOld;
-         sumImaginaryNew -= chargesOld[j] * sOld;
-      }
-
-      // Update the new sum value based on the difference and previous sum
-      // If this is the first call to this function within the same pair of
-      // molecules, then use the ref variable to update new However, if this is
-      // the second time calling it then use the previous result as reference
-      if (first_call) {
-        sumRnew[box][i] = sumRref[box][i] + sumRealNew;
-        sumInew[box][i] = sumIref[box][i] + sumImaginaryNew;
-
-        energyRecipNew += (sumRealNew * (2.0 * sumRref[box][i] + sumRealNew) +
-                           sumImaginaryNew * (2.0 * sumIref[box][i] + sumImaginaryNew)) *
-                          prefactRef[box][i];
-      } else {
-        double oldR = sumRnew[box][i];
-        double oldI = sumInew[box][i];
-        sumRnew[box][i] += sumRealNew;
-        sumInew[box][i] += sumImaginaryNew;
-
-        energyRecipNew += (sumRealNew * (2.0 * oldR + sumRealNew) +
-                           sumImaginaryNew * (2.0 * oldI + sumImaginaryNew)) *
-                          prefactRef[box][i];
       }
     }
+    const int nPad = MolRecipPrepare(box);
+    energyRecipNew = MolRecipDelta(box, nPad, first_call);
 
     GOMC_EVENT_STOP(1, GomcProfileEvent::RECIP_MEMC_ENERGY);
   }

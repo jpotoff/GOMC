@@ -197,6 +197,23 @@ protected:
   std::vector<double> flatChargesBuf;
   std::vector<uint> molLengthsBuf;
 
+  //! Scratch for the per-molecule updates (MolReciprocal, SwapDestRecip,
+  //! SwapSourceRecip, MolExchangeReciprocal). Each builds one list of signed
+  //! pseudo-atoms -- added positions at +q, removed ones at -q -- so a single
+  //! sum over the list is the change in the structure factor. Separate from
+  //! the box buffers above; only ever called from serial move code.
+  std::vector<XYZ> molRecipCoords;
+  std::vector<double> molRecipCharges;
+  std::vector<double> molTrigCosX, molTrigSinX, molTrigCosY, molTrigSinY,
+      molTrigCosZ, molTrigSinZ;
+  //! Pads the pseudo-atom list to a whole number of SIMD lanes with zero
+  //! charges and fills the trig cache. Returns the padded length.
+  int MolRecipPrepare(const uint box);
+  //! sumRnew/sumInew[box] = reference + delta S(k) over the padded list, where
+  //! the reference is sumRref/sumIref when fromRef, else the current
+  //! sumRnew/sumInew. Returns the change in reciprocal energy.
+  double MolRecipDelta(const uint box, const int nPad, const bool fromRef);
+
   const Forcefield &ff;
   const Molecules &mols;
   const Coordinates &currentCoords;
