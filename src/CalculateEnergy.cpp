@@ -558,6 +558,87 @@ void CalculateEnergy::BuildLocalCandidates(const XYZ &center,
   ll.localValid = true;
 }
 
+//
+// Candidate list for a rigid single-molecule move (MoleculeInterTemplate).
+//
+// Exactness is the BuildLocalCandidates argument: reach bounds the
+// minimum-image distance from the center to every atom of the molecule at
+// both its current and its trial position, so by the triangle inequality any
+// atom within rCut of either is within rCut + reach of the center. The caller
+// applies the exact cutoff to each pair.
+//
+// Must be called with the molecule already removed from the cell list, as
+// Translate and Rotation do, so its own atoms are not candidates.
+//
+// Returns -1 when the box is non-orthogonal (ForEachNear does not handle it);
+// the caller then keeps the plain cell path.
+//
+template <typename BoxType>
+int CalculateEnergy::BuildMolPacked(XYZArray const &molCoords, const uint start,
+                                    const uint length, const uint box,
+                                    const BoxType &boxAxes) const {
+  if (!currentAxes.orthogonal[box])
+    return -1;
+  const XYZ c = currentAxes.WrapPBC(currentCoords[start], box);
+  double reachSq = 0.0;
+  for (uint p = 0; p < length; ++p) {
+    reachSq = std::max(
+        reachSq,
+        currentAxes.MinImage(currentCoords[start + p] - c, box).LengthSq());
+    reachSq = std::max(reachSq,
+                       currentAxes.MinImage(molCoords[p] - c, box).LengthSq());
+  }
+  const double radius =
+      std::sqrt(boxAxes.rCutSq[box]) + std::sqrt(reachSq) + kLocalMargin;
+  const double radiusSq = radius * radius;
+
+  const int cap = (int)currentCoords.Count();
+  if ((int)molPackX.size() < cap) {
+    molPackX.resize(cap);
+    molPackY.resize(cap);
+    molPackZ.resize(cap);
+    molPackCharge.resize(cap);
+    molPackKind.resize(cap);
+    molPackMol.resize(cap);
+  }
+
+  int nSrc = 0;
+  const bool walked = cellList.ForEachNear(c, radius, box, [&](const int p) {
+    molPackX[nSrc] = currentCoords.x[p];
+    molPackY[nSrc] = currentCoords.y[p];
+    molPackZ[nSrc] = currentCoords.z[p];
+    molPackCharge[nSrc] = particleCharge[p];
+    molPackKind[nSrc] = particleKind[p];
+    molPackMol[nSrc] = particleMol[p];
+    ++nSrc;
+  });
+  if (!walked)
+    return -1;
+
+  // Keep the atoms within radius of the center, compacting in place.
+  int n = 0;
+  double distSq[GOMC_DISTSQ_CHUNK];
+  for (int base = 0; base < nSrc; base += GOMC_DISTSQ_CHUNK) {
+    const int m = std::min(GOMC_DISTSQ_CHUNK, nSrc - base);
+    boxAxes.BoxType::DistSqRange(distSq, c.x, c.y, c.z, molPackX.data() + base,
+                                 molPackY.data() + base, molPackZ.data() + base,
+                                 m, box);
+    for (int k = 0; k < m; ++k) {
+      if (!(distSq[k] < radiusSq))
+        continue;
+      const int j = base + k;
+      molPackX[n] = molPackX[j];
+      molPackY[n] = molPackY[j];
+      molPackZ[n] = molPackZ[j];
+      molPackCharge[n] = molPackCharge[j];
+      molPackKind[n] = molPackKind[j];
+      molPackMol[n] = molPackMol[j];
+      ++n;
+    }
+  }
+  return n;
+}
+
 template <typename BoxType>
 bool CalculateEnergy::LocalCandidatesCover(XYZArray const &trialPos,
                                            const uint trials, const uint box,
@@ -1706,14 +1787,43 @@ bool CalculateEnergy::MoleculeInterTemplate(const FFType &ff,
     // *idleness*. Three threads spinning through a serial region is more
     // idleness, not less. The wait is a symptom of too little parallel work
     // per region in this system, and the cure is more parallelism, not less.
+    //
+    // Boxes with a real grid take the same loop over a packed candidate list
+    // (BuildMolPacked): every atom within rCut + reach of the molecule, where
+    // reach covers both its old and its trial position. The old cell path
+    // walked the stencil twice per atom, gathered through a heap-allocated
+    // index vector and evaluated one scalar InRcut per candidate. On dense
+    // all-atom octane (500 molecules, 55 A box, RcutCoulomb 12) that made a
+    // displacement 13x the cost of one on ethane in a whole-box-sized box,
+    // for 3.25x the atoms. Non-orthogonal boxes keep the old path.
+    int nPacked = -1;
+    const double *pX = nullptr, *pY = nullptr, *pZ = nullptr, *pQ = nullptr;
+    const int *pKind = nullptr, *pMol = nullptr;
     if (StencilCoversBox(box)) {
-      const int nPacked = BuildBoxPacked(currentCoords, box);
-      const double *const pX = boxPackX.data();
-      const double *const pY = boxPackY.data();
-      const double *const pZ = boxPackZ.data();
-      const double *const pQ = boxPackCharge.data();
-      const int *const pKind = boxPackKind.data();
-      const int *const pMol = boxPackMol.data();
+      nPacked = BuildBoxPacked(currentCoords, box);
+      pX = boxPackX.data();
+      pY = boxPackY.data();
+      pZ = boxPackZ.data();
+      pQ = boxPackCharge.data();
+      pKind = boxPackKind.data();
+      pMol = boxPackMol.data();
+    } else {
+      nPacked = BuildMolPacked(molCoords, start, length, box, boxAxes);
+      if (nPacked >= 0) {
+        pX = molPackX.data();
+        pY = molPackY.data();
+        pZ = molPackZ.data();
+        pQ = molPackCharge.data();
+        pKind = molPackKind.data();
+        pMol = molPackMol.data();
+      }
+    }
+#ifdef GOMC_VERIFY_MOLINTER
+    double verifyREn = 0.0, verifyLJEn = 0.0;
+    bool verifyOverlap = false;
+    const bool verifyPacked = nPacked >= 0 && !StencilCoversBox(box);
+#endif
+    if (nPacked >= 0) {
       const double rCutSqBox = boxAxes.rCutSq[box];
       const double rCutLowSq = forcefield.rCutLowSq;
 
@@ -1798,10 +1908,22 @@ bool CalculateEnergy::MoleculeInterTemplate(const FFType &ff,
 
       tempREn = newREn - oldREn;
       tempLJEn = newLJEn - oldLJEn;
-      GOMC_EVENT_STOP(1, GomcProfileEvent::EN_MOL_INTER);
-      inter_LJ.energy = tempLJEn;
-      inter_coulomb.energy = tempREn;
-      return overlap;
+#ifdef GOMC_VERIFY_MOLINTER
+      if (verifyPacked) {
+        // Keep the packed result and run the cell path below for comparison.
+        verifyREn = tempREn;
+        verifyLJEn = tempLJEn;
+        verifyOverlap = overlap;
+        tempREn = tempLJEn = 0.0;
+        overlap = false;
+      } else
+#endif
+      {
+        GOMC_EVENT_STOP(1, GomcProfileEvent::EN_MOL_INTER);
+        inter_LJ.energy = tempLJEn;
+        inter_coulomb.energy = tempREn;
+        return overlap;
+      }
     }
 
 #ifdef _OPENMP
@@ -1902,6 +2024,20 @@ bool CalculateEnergy::MoleculeInterTemplate(const FFType &ff,
       tempREn += pREn;
       tempLJEn += pLJEn;
     }
+#ifdef GOMC_VERIFY_MOLINTER
+    if (verifyPacked) {
+      const double tol = 1e-9;
+      if (std::abs(verifyREn - tempREn) > tol * (1.0 + std::abs(tempREn)) ||
+          std::abs(verifyLJEn - tempLJEn) > tol * (1.0 + std::abs(tempLJEn)) ||
+          (verifyOverlap != overlap)) {
+        std::cerr << "MoleculeInter packed/cell mismatch: mol " << molIndex
+                  << " real " << verifyREn << " vs " << tempREn << " LJ "
+                  << verifyLJEn << " vs " << tempLJEn << " overlap "
+                  << verifyOverlap << " vs " << overlap << std::endl;
+        std::abort();
+      }
+    }
+#endif
     GOMC_EVENT_STOP(1, GomcProfileEvent::EN_MOL_INTER);
   }
 

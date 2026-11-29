@@ -470,6 +470,16 @@ private:
   mutable unsigned boxPackVersion = 0;
   mutable int boxPackCount = 0;
 
+  // Candidate list for MoleculeInterTemplate's cell-list case, packed like
+  // boxPack*. Built and read within one call, so it carries no cache state;
+  // separate from boxPack* and localLists so it cannot clobber either.
+  template <typename BoxType>
+  int BuildMolPacked(XYZArray const &molCoords, const uint start,
+                     const uint length, const uint box,
+                     const BoxType &boxAxes) const;
+  mutable std::vector<double> molPackX, molPackY, molPackZ, molPackCharge;
+  mutable std::vector<int> molPackKind, molPackMol;
+
   // Candidate list from BeginLocalCandidates, packed like boxPack*. One per
   // OpenMP thread, so SMC particles grown in parallel each keep their own;
   // Local() picks the calling thread's.

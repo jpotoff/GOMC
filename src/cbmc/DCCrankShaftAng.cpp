@@ -192,11 +192,18 @@ void DCCrankShaftAng::BuildOld(TrialMol &oldMol, uint molIndex) {
     multiPosRotions[a].Add(0, center);
     // Wrap the atom coordinates
     data->axes.WrapPBC(multiPosRotions[a], oldMol.GetBox());
+  }
+  // Every trial of every moved atom sits near a0: one candidate list serves
+  // them all, instead of a cell-list walk per trial position.
+  data->calc.BeginLocalCandidates(center, multiPosRotions, numAtom, nLJTrials,
+                                  oldMol.GetBox());
+  for (uint a = 0; a < numAtom; a++) {
     // Calculate nonbonded energy
     data->calc.ParticleInter(inter, real, multiPosRotions[a], overlap, atoms[a],
                              molIndex, oldMol.GetBox(), nLJTrials);
     ParticleNonbonded(oldMol, multiPosRotions[a], atoms[a], nLJTrials);
   }
+  data->calc.EndLocalCandidates();
 
   for (uint trial = 0; trial < nLJTrials; ++trial) {
     ljWeights[trial] *= exp(-1 * data->ff.beta *
@@ -263,11 +270,17 @@ void DCCrankShaftAng::BuildNew(TrialMol &newMol, uint molIndex) {
   for (uint a = 0; a < numAtom; a++) {
     // Wrap the atom coordinates
     data->axes.WrapPBC(multiPosRotions[a], newMol.GetBox());
+  }
+  // One candidate list for all trials; see BuildOld.
+  data->calc.BeginLocalCandidates(center, multiPosRotions, numAtom, nLJTrials,
+                                  newMol.GetBox());
+  for (uint a = 0; a < numAtom; a++) {
     // Calculate nonbonded energy
     data->calc.ParticleInter(inter, real, multiPosRotions[a], overlap, atoms[a],
                              molIndex, newMol.GetBox(), nLJTrials);
     ParticleNonbonded(newMol, multiPosRotions[a], atoms[a], nLJTrials);
   }
+  data->calc.EndLocalCandidates();
 
   for (uint trial = 0; trial < nLJTrials; trial++) {
     ljWeights[trial] *= exp(-1 * data->ff.beta *
