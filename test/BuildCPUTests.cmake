@@ -26,6 +26,13 @@ function(add_ensemble_test name ENSEMBLE_ID ENSEMBLE_LABEL)
 
     set_target_properties(${name} PROPERTIES COMPILE_FLAGS "${flags}")
 
+    # Bounds-check std::vector::operator[] and similar in the test builds.
+    # An out-of-range read returns whatever is in memory, so an energy check
+    # alone can pass by luck: MoleculeExchange3Liq read one TrialMol past the
+    # end of a vector, and the test process happened to find a zero there.
+    # With this the access aborts. Production builds are unaffected.
+    target_compile_definitions(${name} PRIVATE _GLIBCXX_ASSERTIONS)
+
     add_test(NAME BasicTypesTest_${ENSEMBLE_LABEL}
              COMMAND ${name} --gtest_filter=BasicTypesTest.*)
     add_test(NAME MolLookupTest_${ENSEMBLE_LABEL}

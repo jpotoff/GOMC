@@ -1356,8 +1356,9 @@ TEST_F(EwaldMovesTest, MultiParticleMoveConsistency) {
 //
 // MEMC consistency.
 //
-// Runs real MEMC-2 and MEMC-3 moves -- inter-box (MoleculeExchange2/3) and
-// intra-box (IntraMoleculeExchange2/3) -- through Simulation::RunSimulation,
+// Runs real MEMC-2 and MEMC-3 moves -- inter-box (MoleculeExchange2/3),
+// intra-box (IntraMoleculeExchange2/3) and the liquid-phase variants
+// (MoleculeExchange2Liq/3Liq) -- through Simulation::RunSimulation,
 // then checks that the energies GOMC tracked incrementally match a full
 // recomputation. That exercises Ewald::MolExchangeReciprocal on both of its
 // paths: first_call (reference sumRref) for the inter-box moves and the
@@ -1389,8 +1390,9 @@ protected:
     }
   }
 
-  // MEMC-<type> and IntraMEMC-<type> at equal frequency, nothing else.
-  void WriteConfig(const int type, const ulong steps) {
+  // MEMC-<type> and IntraMEMC-<type> at equal frequency, or with liquid set
+  // MEMC-<type>-Liq alone (it has no intra-box counterpart). Nothing else.
+  void WriteConfig(const int type, const bool liquid, const ulong steps) {
     FILE *f = fopen("in.conf", "w");
     fprintf(f, "Restart False\n");
     fprintf(f, "Checkpoint False\n");
@@ -1428,8 +1430,12 @@ protected:
     fprintf(f, "SwapFreq 0.0\n");
     fprintf(f, "RegrowthFreq 0.0\n");
     fprintf(f, "VolFreq 0.0\n");
-    fprintf(f, "MEMC-%dFreq 0.5\n", type);
-    fprintf(f, "IntraMEMC-%dFreq 0.5\n", type);
+    if (liquid) {
+      fprintf(f, "MEMC-%d-LiqFreq 1.0\n", type);
+    } else {
+      fprintf(f, "MEMC-%dFreq 0.5\n", type);
+      fprintf(f, "IntraMEMC-%dFreq 0.5\n", type);
+    }
     fprintf(f, "ExchangeVolumeDim 4.0 4.0 4.0\n");
     fprintf(f, "ExchangeRatio 1\n");
     fprintf(f, "ExchangeLargeKind ETB\n");
@@ -1465,8 +1471,10 @@ protected:
     fclose(f);
   }
 
-  void RunAndCheck(const int type, const ulong steps) {
-    WriteConfig(type, steps);
+  void RunAndCheck(const int type, const bool liquid, const ulong steps) {
+    WriteConfig(type, liquid, steps);
+    const std::string name =
+        "MEMC-" + std::to_string(type) + (liquid ? "-Liq" : "");
     Simulation sim("in.conf");
     sim.RunSimulation();
 
@@ -1477,10 +1485,11 @@ protected:
       memcAccepted += sim.GetMoveSettings().GetAcceptTot(b, mv::MEMC);
       intraAccepted += sim.GetMoveSettings().GetAcceptTot(b, mv::INTRA_MEMC);
     }
-    std::cout << "MEMC-" << type << " accepted: inter " << memcAccepted
+    std::cout << name << " accepted: inter " << memcAccepted
               << ", intra " << intraAccepted << std::endl;
-    EXPECT_GT(memcAccepted, 0u) << "no inter-box MEMC-" << type << " accepted";
-    EXPECT_GT(intraAccepted, 0u) << "no intra-box MEMC-" << type << " accepted";
+    EXPECT_GT(memcAccepted, 0u) << "no inter-box " << name << " accepted";
+    if (!liquid)
+      EXPECT_GT(intraAccepted, 0u) << "no intra-box " << name << " accepted";
 
     // Tracked (incremental) energies against a full recomputation. Simulation
     // only overwrites the tracked energies after a drift of 1e10, and its own
@@ -1506,7 +1515,11 @@ protected:
   char *origDir;
 };
 
-TEST_F(EwaldMEMCTest, MEMC2MoveConsistency) { RunAndCheck(2, 1000); }
+TEST_F(EwaldMEMCTest, MEMC2MoveConsistency) { RunAndCheck(2, false, 1000); }
 
-TEST_F(EwaldMEMCTest, MEMC3MoveConsistency) { RunAndCheck(3, 1000); }
+TEST_F(EwaldMEMCTest, MEMC3MoveConsistency) { RunAndCheck(3, false, 1000); }
+
+TEST_F(EwaldMEMCTest, MEMC2LiqMoveConsistency) { RunAndCheck(2, true, 1000); }
+
+TEST_F(EwaldMEMCTest, MEMC3LiqMoveConsistency) { RunAndCheck(3, true, 1000); }
 #endif
