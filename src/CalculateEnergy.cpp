@@ -2076,6 +2076,8 @@ void CalculateEnergy::ParticleNonbondedTemplate(
   const uint kindI = kind.AtomKind(partIndex);
   const double rCutSqBox = boxAxes.rCutSq[box];
   const double rCutSqVdw = forcefield.rCutSq;
+  // Under Ewald intramolecular Coulomb has no cutoff; see CalcCoulombAdd_1_4.
+  const bool allPairs = forcefield.ewald;
   double distSq[GOMC_DISTSQ_CHUNK];
   for (; partner != end; ++partner) {
     if (!trialMol.AtomExists(*partner))
@@ -2094,7 +2096,7 @@ void CalculateEnergy::ParticleNonbondedTemplate(
                                    trialPos.z + base, m, box);
       for (int k = 0; k < m; ++k) {
         const double d = distSq[k];
-        if (!(rCutSqBox > d))
+        if (!allPairs && !(rCutSqBox > d))
           continue;
         double &en = inter[base + k];
         if (!(rCutSqVdw < d))
@@ -2835,7 +2837,8 @@ void CalculateEnergy::ParticleNonbondedPairs(
         continue;
       double distSq;
       if (!currentAxes.InRcut(distSq, tp, 0, trialMol.GetCoords(), *partner,
-                              box))
+                              box) &&
+          !forcefield.ewald)
         continue;
       instr::PairE e;
       e.partner = *partner;
@@ -3036,7 +3039,10 @@ CalculateEnergy::IntraComponents(const uint box) const {
       uint a1 = list.part1[i], a2 = list.part2[i];
       uint p1 = mols.start[molIndex] + a1;
       uint p2 = mols.start[molIndex] + a2;
-      if (!currentAxes.InRcut(distSq, currentCoords, p1, p2, box))
+      // InRcut always sets distSq; under Ewald keep every pair (see
+      // CalcCoulombAdd_1_4). LJ applies its own rCut.
+      if (!currentAxes.InRcut(distSq, currentCoords, p1, p2, box) &&
+          !forcefield.ewald)
         continue;
       if (NB)
         lj += forcefield.particles->CalcEn(distSq, molKind.AtomKind(a1),
@@ -3251,7 +3257,10 @@ void CalculateEnergy::MolNonbond(double &energy, MoleculeKind const &molKind,
   for (uint i = 0; i < molKind.nonBonded.count; ++i) {
     uint p1 = mols.start[molIndex] + molKind.nonBonded.part1[i];
     uint p2 = mols.start[molIndex] + molKind.nonBonded.part2[i];
-    if (currentAxes.InRcut(distSq, currentCoords, p1, p2, box)) {
+    // InRcut always sets distSq; under Ewald keep every pair (see
+    // CalcCoulombAdd_1_4). CalcEn applies its own rCut.
+    if (currentAxes.InRcut(distSq, currentCoords, p1, p2, box) ||
+        forcefield.ewald) {
       energy += forcefield.particles->CalcEn(
           distSq, molKind.AtomKind(molKind.nonBonded.part1[i]),
           molKind.AtomKind(molKind.nonBonded.part2[i]), 1.0);
@@ -3283,7 +3292,9 @@ void CalculateEnergy::MolNonbond(double &energy, cbmc::TrialMol const &mol,
     uint p1 = molKind.nonBonded.part1[i];
     uint p2 = molKind.nonBonded.part2[i];
     if (mol.AtomExists(p1) && mol.AtomExists(p2)) {
-      if (currentAxes.InRcut(distSq, mol.GetCoords(), p1, p2, mol.GetBox())) {
+      // See MolNonbond above: all pairs under Ewald.
+      if (currentAxes.InRcut(distSq, mol.GetCoords(), p1, p2, mol.GetBox()) ||
+          forcefield.ewald) {
         energy += forcefield.particles->CalcEn(distSq, molKind.AtomKind(p1),
                                                molKind.AtomKind(p2), 1.0);
         if (electrostatic) {
