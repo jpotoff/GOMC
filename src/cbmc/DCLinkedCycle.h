@@ -62,6 +62,8 @@ private:
   // bondKind between bonded[i] and focus
   uint bondKinds[MAX_BONDS];
   bool bondedInRing[MAX_BONDS];
+  // exocyclic bond bonded[i]-focus with sampled length (FlexibleBond.h)
+  bool flexible[MAX_BONDS];
 
   std::vector<std::vector<mol_setup::Dihedral>> bondedFocusDih;
   // whether the ends of each dihedral in bondedFocusDih are a true 1-4 pair

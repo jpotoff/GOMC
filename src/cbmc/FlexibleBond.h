@@ -27,8 +27,11 @@ namespace cbmc {
 // normalisations already do). The bond energy is therefore added to the
 // molecule's energy but not to its weight, as for fixed bonds.
 //
-// Bonds to hydrogen, bonds with a fixed (or non-positive) Kb, and ring bonds
-// (DCCyclic) are not sampled.
+// Bonds to hydrogen, bonds with a fixed (or non-positive) Kb, and bonds in the
+// body of a ring are not sampled. Every other bond of a ring molecule is,
+// including those joining a substituent or another ring to a ring atom; all
+// growth components (DC*Hedron, DC*Cycle) must agree on this, since a bond can
+// be grown from either end.
 
 // Atoms lighter than this (H, D, T and massless sites) keep their bonds fixed.
 static const double FLEXIBLE_BOND_MIN_MASS = 3.5;
@@ -70,6 +73,15 @@ inline double SampleBondLength(Rng &rng, double b0, double kb, double beta) {
     if (rng() < a * a)
       return l;
   }
+}
+
+// Length of a newly grown bond of kind `bondKind`: drawn if flexible, else b0.
+template <class Data>
+inline double NewBondLength(const Data *data, bool flexible, uint bondKind) {
+  const FFBonds &bonds = data->ff.bonds;
+  return flexible ? SampleBondLength(data->prng, bonds.Length(bondKind),
+                                     bonds.Stiffness(bondKind), data->ff.beta)
+                  : bonds.Length(bondKind);
 }
 
 } // namespace cbmc

@@ -5,6 +5,7 @@ A copy of the MIT License can be found in License.txt with this program or at
 ******************************************************************************/
 #include "DCFreeCycleSeed.h"
 #include "DCData.h"
+#include "FlexibleBond.h"
 #include "Forcefield.h"
 #include "MolSetup.h"
 #include "NumLib.h"
@@ -46,7 +47,13 @@ DCFreeCycleSeed::DCFreeCycleSeed(DCData *data, const mol_setup::MolKind &kind,
         cycAtoms.end()) {
       bondedInRing[i] = true;
     }
+    flexible[i] = !bondedInRing[i] &&
+                  IsFlexibleBond(data, kind, hed.Focus(), hed.Bonded(i),
+                                 bondKinds[i]);
   }
+  anchorFlexible =
+      !bondedInRing[hed.NumBond()] &&
+      IsFlexibleBond(data, kind, hed.Focus(), hed.Prev(), anchorKind);
 
   if (data->nLJTrialsNth < 1) {
     std::cout << "Error: CBMC secondary atom trials must be greater than 0.\n";
@@ -78,6 +85,8 @@ void DCFreeCycleSeed::PrepareOld(TrialMol &oldMol, uint molIndex) {
   bondEnergy += data->ff.bonds.Calc(anchorKind, anchorBondOld);
 }
 
+// Ring bonds keep their current length; flexible exocyclic bonds are drawn
+// once and shared by every trial of the step, as in DCFreeHedron.
 void DCFreeCycleSeed::SetBondLengthNew(TrialMol &newMol) {
   for (uint i = 0; i < hed.NumBond(); ++i) {
     // use bondLength from bCoords if it is in the ring body
@@ -85,14 +94,14 @@ void DCFreeCycleSeed::SetBondLengthNew(TrialMol &newMol) {
       bondLength[i] =
           newMol.GetBCoords().Difference(hed.Bonded(i), hed.Focus()).Length();
     } else {
-      bondLength[i] = data->ff.bonds.Length(bondKinds[i]);
+      bondLength[i] = NewBondLength(data, flexible[i], bondKinds[i]);
     }
   }
   if (bondedInRing[hed.NumBond()]) {
     anchorBond =
         newMol.GetBCoords().Difference(hed.Focus(), hed.Prev()).Length();
   } else {
-    anchorBond = data->ff.bonds.Length(anchorKind);
+    anchorBond = NewBondLength(data, anchorFlexible, anchorKind);
   }
 }
 

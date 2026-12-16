@@ -47,6 +47,11 @@ public:
   void BuildGrowInCav(TrialMol &oldMol, TrialMol &newMol, uint molIndex);
   ~DCCyclic();
 
+  // Is the bond a0-a1 part of a ring body (kept rigid in growth)?
+  bool IsRingBond(uint a0, uint a1) const {
+    return isRing[a0] && isRing[a1] && ringIdx[a0] == ringIdx[a1];
+  }
+
 private:
   // Find the two nodes that are forming dihedral or angle and initialize it.
   void InitCrankShaft(const mol_setup::MolKind &kind);

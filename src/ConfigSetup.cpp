@@ -2349,7 +2349,7 @@ void ConfigSetup::verifyInputs(void) {
     printf("%-40s %-s \n", "Info: Flexible bonds sampled for",
            "bonds between heavy atoms with finite Kb");
     printf("%-40s %-s \n", "Info: Flexible bonds kept fixed for",
-           "bonds to hydrogen (mass < 3.5 amu), fixed Kb, rings");
+           "bonds to hydrogen (mass < 3.5 amu), fixed Kb, ring bonds");
     printf("%-40s %-s \n", "Info: Flexible bonds sampled in",
            "CBMC swap, intra-swap, regrowth (not translate/rotate)");
   }

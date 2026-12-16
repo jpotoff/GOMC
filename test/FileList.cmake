@@ -11,6 +11,7 @@ set(TestSources
     test/src/ForcefieldAnalyticTest.cpp
     test/src/BranchSamplerTest.cpp
     test/src/FlexibleBondTest.cpp
+    test/src/FlexibleRingBondTest.cpp
     test/src/TopoDistanceTest.cpp
     test/src/RecoilGrowthTest.cpp
     test/src/SMCGrowthTest.cpp

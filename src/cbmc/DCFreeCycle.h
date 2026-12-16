@@ -46,6 +46,10 @@ private:
   // bondKind between bonded[i] and focus
   uint bondKinds[MAX_BONDS];
   bool bondedInRing[MAX_BONDS];
+  // exocyclic bond with sampled length (FlexibleBond.h): bonded[i]-focus and
+  // prev-focus (prev can belong to another ring)
+  bool flexible[MAX_BONDS];
+  bool anchorFlexible;
 };
 } // namespace cbmc
 

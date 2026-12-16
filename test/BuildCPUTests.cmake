@@ -58,6 +58,11 @@ function(add_ensemble_test name ENSEMBLE_ID ENSEMBLE_LABEL)
     add_test(NAME EwaldMovesTest_${ENSEMBLE_LABEL}
              COMMAND ${name} --gtest_filter=EwaldMovesTest.*)
 
+    if(${ENSEMBLE_ID} EQUAL 1)
+        add_test(NAME FlexibleRingBondTest_${ENSEMBLE_LABEL}
+                 COMMAND ${name} --gtest_filter=FlexibleRingBondTest.*)
+    endif()
+
     if(${ENSEMBLE_ID} EQUAL 2 OR ${ENSEMBLE_ID} EQUAL 3)
         add_test(NAME EwaldMultiBoxTest_${ENSEMBLE_LABEL}
                  COMMAND ${name} --gtest_filter=EwaldMultiBoxTest.*)

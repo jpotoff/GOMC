@@ -10,6 +10,7 @@ A copy of the MIT License can be found in License.txt with this program or at
 #include <numeric>
 
 #include "DCData.h"
+#include "FlexibleBond.h"
 #include "Forcefield.h"
 #include "MolSetup.h"
 #include "NumLib.h"
@@ -53,6 +54,9 @@ DCLinkedCycle::DCLinkedCycle(DCData *data, const mol_setup::MolKind &kind,
       focBondedRing = i;
       bondedInRing[i] = true;
     }
+    flexible[i] = !bondedInRing[i] &&
+                  IsFlexibleBond(data, kind, hed.Focus(), hed.Bonded(i),
+                                 bondKinds[i]);
   }
   assert(focBondedRing != -1);
 
@@ -148,6 +152,9 @@ void DCLinkedCycle::PrepareOld(TrialMol &oldMol, uint molIndex) {
   }
 }
 
+// Ring bonds keep their current length; flexible exocyclic bonds are drawn
+// once and shared by every trial of the step. An exocyclic bond is never part
+// of a cycle, so its outer atom cannot have been placed already.
 void DCLinkedCycle::SetBondLengthNew(TrialMol &newMol) {
   for (uint i = 0; i < hed.NumBond(); ++i) {
     // use bondLength from bCoords if it is in the ring body
@@ -155,7 +162,7 @@ void DCLinkedCycle::SetBondLengthNew(TrialMol &newMol) {
       bondLength[i] =
           newMol.GetBCoords().Difference(hed.Bonded(i), hed.Focus()).Length();
     } else {
-      bondLength[i] = data->ff.bonds.Length(bondKinds[i]);
+      bondLength[i] = NewBondLength(data, flexible[i], bondKinds[i]);
     }
   }
   // anchorBond is built, we need the actual length
